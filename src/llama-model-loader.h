@@ -175,7 +175,9 @@ struct llama_model_loader {
     std::map<ctx_key, ggml_context_ptr, ctx_key_comparator> ctx_map;
 
     // buffer types of the matmul weights, their scales are placed with them
+    // track matmul weight buffer types and ops (e.g. MUL_MAT vs MUL_MAT_ID)
     std::unordered_map<std::string, ggml_backend_buffer_type_t> matmul_weight_bufts;
+    std::unordered_map<std::string, ggml_op> matmul_weight_ops;
 
     // track tensors that had to be moved for debugging:
     size_t n_tensors_moved = 0;

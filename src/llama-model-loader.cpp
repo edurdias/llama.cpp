@@ -1449,6 +1449,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         if (is_matmul_weight) {
             matmul_weight_bufts[tn.str()] = buft;
+            matmul_weight_ops[tn.str()]   = op;
         }
 
         return buft;
@@ -1670,7 +1671,8 @@ void llama_model_loader::plan_iq_repack(const llama_hparams & hparams, bool use_
             if (t->type != GGML_TYPE_IQ3_S || (t->ne[0] % 256 != 0)) {
                 continue;
             }
-            if (matmul_weight_bufts.find(ggml_get_name(t)) == matmul_weight_bufts.end()) {
+            const auto it_op = matmul_weight_ops.find(ggml_get_name(t));
+            if (it_op == matmul_weight_ops.end()) {
                 continue;
             }
 
@@ -1681,8 +1683,8 @@ void llama_model_loader::plan_iq_repack(const llama_hparams & hparams, bool use_
             t_q41.nb[2] = t_q41.nb[1] * t_q41.ne[1];
             t_q41.nb[3] = t_q41.nb[2] * t_q41.ne[2];
 
-            // Verify backend device supports MUL_MAT / MUL_MAT_ID with Q4_1 using a real scratch graph.
-            const ggml_op op = (t_q41.ne[2] > 1) ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT;
+            // Verify backend device supports the tensor's actual matmul op with Q4_1 using a real scratch graph.
+            const ggml_op op = it_op->second;
             if (!weight_buft_supported(hparams, &t_q41, nullptr, op, key.buft, dev)) {
                 continue;
             }

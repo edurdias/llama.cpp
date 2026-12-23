@@ -2522,7 +2522,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--repack-iq"},
         {"--no-repack-iq"},
-        string_format("repack IQ3_S GPU matmul weights to Q4_1 (exact 4-bit nibbles, <=1.2e-3 fp16 scale rounding) when VRAM headroom allows (default: %s)", params.repack_iq ? "enabled" : "disabled"),
+        string_format("repack IQ3_S GPU matmul weights to Q4_1 (exact 4-bit nibbles, <=1.2e-3 fp16 scale rounding relative to sub-block full scale) when VRAM headroom allows; reserves max(2 GiB, 15%% VRAM) only and does not account for large -c KV allocations (default: %s)", params.repack_iq ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.repack_iq = value;
         }
