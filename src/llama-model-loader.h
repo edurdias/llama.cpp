@@ -82,6 +82,7 @@ struct llama_model_loader {
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;
+    bool repack_iq = false;
 
     // handle TENSOR_READ_LAZY
     // use case: keep PLE / engrams embd tensors on disk, read them on demand
@@ -182,6 +183,14 @@ struct llama_model_loader {
     std::string first_tensor_moved_type_name;
     ggml_backend_buffer_type_t first_moved_from_buft = nullptr;
     ggml_backend_buffer_type_t first_moved_to_buft = nullptr;
+
+    // track VRAM-headroom IQ3_S -> Q4_1 repacking:
+    size_t n_tensors_repacked = 0;
+    size_t repacked_extra_bytes = 0;
+
+    // Plan per-device IQ3_S -> Q4_1 repacking after all tensors are created and
+    // base size_data is known, skipping dry runs (no_alloc) and mmap host-ptr buffers.
+    void plan_iq_repack(const llama_hparams & hparams, bool use_mmap_buffer);
 
     llama_model_loader(
         struct gguf_context * metadata,

@@ -2760,6 +2760,51 @@ void dequantize_row_iq3_s(const block_iq3_s * GGML_RESTRICT x, float * GGML_REST
     }
 }
 
+bool ggml_repack_iq3_s_to_q4_1(const void * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t n_elements) {
+    GGML_ASSERT(n_elements % QK_K == 0);
+    const int64_t nb = n_elements / QK_K;
+    const block_iq3_s * GGML_RESTRICT x = (const block_iq3_s *) src;
+    block_q4_1 * GGML_RESTRICT out = (block_q4_1 *) dst;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const bool d_finite = isfinite(d);
+
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            const int ls = (ib32 & 1) ? (x[i].scales[ib32 / 2] >> 4) : (x[i].scales[ib32 / 2] & 0x0f);
+            const float db = d * (1 + 2 * ls);
+
+            block_q4_1 * blk = &out[i * (QK_K / QK4_1) + ib32];
+            blk->d = GGML_FP32_TO_FP16(2.0f * db);
+            const float d_q4 = GGML_FP16_TO_FP32(blk->d);
+            blk->m = GGML_FP32_TO_FP16(-7.5f * d_q4);
+            if (d_finite && (!isfinite(d_q4) || !isfinite(GGML_FP16_TO_FP32(blk->m)))) {
+                return false;
+            }
+
+            const uint8_t * qs_sub    = x[i].qs + 8 * ib32;
+            const uint8_t   qh_byte   = x[i].qh[ib32];
+            const uint8_t * signs_sub = x[i].signs + 4 * ib32;
+
+            uint8_t q[QK4_1];
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t * grid1 = (const uint8_t *)(iq3s_grid + (qs_sub[2 * l + 0] | ((qh_byte << (8 - 2 * l)) & 256)));
+                const uint8_t * grid2 = (const uint8_t *)(iq3s_grid + (qs_sub[2 * l + 1] | ((qh_byte << (7 - 2 * l)) & 256)));
+                for (int j = 0; j < 4; ++j) {
+                    const int v0 = (int) grid1[j] * ((signs_sub[l] & kmask_iq2xs[j + 0]) ? -1 : 1);
+                    const int v1 = (int) grid2[j] * ((signs_sub[l] & kmask_iq2xs[j + 4]) ? -1 : 1);
+                    q[8 * l + j + 0] = (uint8_t) ((v0 + 15) >> 1);
+                    q[8 * l + j + 4] = (uint8_t) ((v1 + 15) >> 1);
+                }
+            }
+            for (int j = 0; j < QK4_1 / 2; ++j) {
+                blk->qs[j] = (uint8_t) (q[j] | (q[j + QK4_1 / 2] << 4));
+            }
+        }
+    }
+    return true;
+}
+
 // ====================== 1.5625 bpw (de)-quantization
 
 void dequantize_row_iq1_s(const block_iq1_s * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {

@@ -1530,17 +1530,17 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return nullptr;
     }
 
+    const bool duplicated = flags & TENSOR_DUPLICATED;
+
     ggml_context * ctx = ctx_for_buft(buft);
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
-    if (flags & TENSOR_DUPLICATED) {
+    if (duplicated) {
         ggml_tensor * t = ggml_get_tensor(ctx, tn.str().c_str());
         if (t) {
             return t;
         }
     }
-
-    const bool duplicated = flags & TENSOR_DUPLICATED;
 
     struct ggml_tensor * tensor = ggml_dup_tensor(ctx, &t_meta);
     ggml_set_name(tensor, ggml_get_name(&t_meta));
@@ -1592,6 +1592,124 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
         LLAMA_LOG_DEBUG("%s: tensor '%s' (%s) (and %zu others) cannot be used with preferred buffer type %s, using %s instead\n",
             __func__, first_tensor_moved_name.c_str(), first_tensor_moved_type_name.c_str(), n_tensors_moved - 1,
             ggml_backend_buft_name(first_moved_from_buft), ggml_backend_buft_name(first_moved_to_buft));
+    }
+}
+
+void llama_model_loader::plan_iq_repack(const llama_hparams & hparams, bool use_mmap_buffer) {
+    if (!repack_iq || no_alloc || files.empty()) {
+        return;
+    }
+
+    // Sum exact planned base bytes and eligible IQ3_S matmul tensor counts per GPU device.
+    std::unordered_map<ggml_backend_dev_t, size_t> dev_planned_bytes;
+    std::unordered_map<ggml_backend_dev_t, size_t> dev_iq3s_count;
+    for (const auto & [key, ctx_ptr] : ctx_map) {
+        if (key.lazy) {
+            continue;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(key.buft);
+        if (!dev) {
+            continue;
+        }
+        size_t bytes = 0;
+        size_t iq3s = 0;
+        const bool is_default_buft = key.buft == ggml_backend_dev_buffer_type(dev);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t != nullptr; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
+            bytes += ggml_nbytes(t);
+            if (is_default_buft && t->type == GGML_TYPE_IQ3_S && (t->ne[0] % 256 == 0) &&
+                matmul_weight_bufts.find(ggml_get_name(t)) != matmul_weight_bufts.end()) {
+                iq3s++;
+            }
+        }
+        dev_planned_bytes[dev] += bytes;
+        dev_iq3s_count[dev] += iq3s;
+    }
+
+    // Compute per-device headroom budget above planned base weights + reserve
+    // (at least 2 GiB or 15% of device VRAM for KV cache and compute scratch).
+    std::unordered_map<ggml_backend_dev_t, size_t> dev_budget;
+    for (const auto & [dev, planned] : dev_planned_bytes) {
+        if (dev_iq3s_count[dev] == 0) {
+            continue;
+        }
+        const enum ggml_backend_dev_type dtype = ggml_backend_dev_type(dev);
+        if (dtype != GGML_BACKEND_DEVICE_TYPE_GPU && dtype != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (use_mmap && use_mmap_buffer && props.caps.buffer_from_host_ptr) {
+            // Host-pointer mmap contexts (e.g. Metal with mmap) wrap file pages
+            // directly rather than allocating a writable device buffer.
+            LLAMA_LOG_WARN("%s: skipping --repack-iq on %s while mmap host-pointer buffers are active (use --no-mmap to enable)\n",
+                __func__, ggml_backend_dev_name(dev));
+            continue;
+        }
+        size_t mem_free = 0, mem_total = 0;
+        ggml_backend_dev_memory(dev, &mem_free, &mem_total);
+        const size_t kv_reserve = std::max<size_t>(2 * GiB, (mem_total / 100) * 15);
+        const size_t needed = planned + kv_reserve;
+        dev_budget[dev] = mem_free > needed ? (mem_free - needed) : 0;
+    }
+
+    // Promote eligible IQ3_S matmul weights to Q4_1 in place while within budget.
+    for (auto & [key, ctx_ptr] : ctx_map) {
+        if (key.lazy) {
+            continue;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(key.buft);
+        if (!dev || key.buft != ggml_backend_dev_buffer_type(dev)) {
+            continue;
+        }
+        auto it_b = dev_budget.find(dev);
+        if (it_b == dev_budget.end() || it_b->second == 0) {
+            continue;
+        }
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t != nullptr; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
+            if (t->type != GGML_TYPE_IQ3_S || (t->ne[0] % 256 != 0)) {
+                continue;
+            }
+            if (matmul_weight_bufts.find(ggml_get_name(t)) == matmul_weight_bufts.end()) {
+                continue;
+            }
+
+            ggml_tensor t_q41 = *t;
+            t_q41.type  = GGML_TYPE_Q4_1;
+            t_q41.nb[0] = ggml_type_size(GGML_TYPE_Q4_1);
+            t_q41.nb[1] = ggml_row_size(GGML_TYPE_Q4_1, t_q41.ne[0]);
+            t_q41.nb[2] = t_q41.nb[1] * t_q41.ne[1];
+            t_q41.nb[3] = t_q41.nb[2] * t_q41.ne[2];
+
+            // Verify backend device supports MUL_MAT / MUL_MAT_ID with Q4_1 using a real scratch graph.
+            const ggml_op op = (t_q41.ne[2] > 1) ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT;
+            if (!weight_buft_supported(hparams, &t_q41, nullptr, op, key.buft, dev)) {
+                continue;
+            }
+
+            const size_t orig_bytes  = ggml_nbytes(t);
+            const size_t new_bytes   = ggml_nbytes(&t_q41);
+            const size_t delta_bytes = new_bytes > orig_bytes ? (new_bytes - orig_bytes) : 0;
+            if (it_b->second < delta_bytes) {
+                continue;
+            }
+
+            t->type  = t_q41.type;
+            t->nb[0] = t_q41.nb[0];
+            t->nb[1] = t_q41.nb[1];
+            t->nb[2] = t_q41.nb[2];
+            t->nb[3] = t_q41.nb[3];
+
+            it_b->second -= delta_bytes;
+            size_data += delta_bytes;
+            n_tensors_repacked++;
+            repacked_extra_bytes += delta_bytes;
+        }
+    }
+
+    if (n_tensors_repacked > 0) {
+        LLAMA_LOG_INFO("%s: repacked %zu IQ3_S matmul tensor(s) to Q4_1 (+%.2f MiB VRAM, exact nibbles, <=1.2e-3 fp16 scale rounding)\n",
+            __func__, n_tensors_repacked, repacked_extra_bytes / (1024.0 * 1024.0));
     }
 }
 
@@ -1690,7 +1808,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
             continue;
         }
         own.insert(weight);
-        own_ranges.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
+        own_ranges.push_back({ weight->offs, weight->offs + ggml_nbytes(weight->tensor) });
     }
 
     for (const auto & it : ctx_map) {
@@ -1703,7 +1821,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
             if (!weight || weight->idx != idx || own.count(weight)) {
                 continue;
             }
-            other.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
+            other.push_back({ weight->offs, weight->offs + ggml_nbytes(weight->tensor) });
         }
     }
 
@@ -1871,6 +1989,8 @@ bool llama_model_loader::load_all_data(
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
+    std::vector<uint8_t> iq_src_buf;
+    std::vector<uint8_t> iq_dst_buf;
     for (struct ggml_tensor * cur : tensors) {
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
@@ -1887,6 +2007,34 @@ bool llama_model_loader::load_all_data(
         size_t n_size = ggml_nbytes(cur);
 
         const bool from_mapping = use_mmap || lazy.has(cur);
+
+        if (cur->type == GGML_TYPE_Q4_1 && weight->tensor->type == GGML_TYPE_IQ3_S) {
+            const size_t src_size = ggml_nbytes(weight->tensor);
+            const uint8_t * src_ptr = nullptr;
+            if (from_mapping) {
+                const auto & mapping = mappings.at(weight->idx);
+                src_ptr = (const uint8_t *) mapping->addr() + weight->offs;
+            } else {
+                iq_src_buf.resize(src_size);
+                const auto & file = files.at(weight->idx);
+                file->seek(weight->offs, SEEK_SET);
+                file->read_raw(iq_src_buf.data(), src_size);
+                src_ptr = iq_src_buf.data();
+            }
+            if (check_tensors && !ggml_validate_row_data(weight->tensor->type, src_ptr, src_size)) {
+                throw std::runtime_error(format("source tensor '%s' has invalid IQ3_S data", ggml_get_name(cur)));
+            }
+            iq_dst_buf.resize(n_size);
+            if (!ggml_repack_iq3_s_to_q4_1(src_ptr, iq_dst_buf.data(), ggml_nelements(cur))) {
+                throw std::runtime_error(format("tensor '%s' IQ3_S scale overflows Q4_1 fp16 range", ggml_get_name(cur)));
+            }
+            if (check_tensors && !ggml_validate_row_data(cur->type, iq_dst_buf.data(), n_size)) {
+                throw std::runtime_error(format("repacked tensor '%s' has invalid data", ggml_get_name(cur)));
+            }
+            ggml_backend_tensor_set(cur, iq_dst_buf.data(), 0, n_size);
+            size_done += n_size;
+            continue;
+        }
 
         if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);

@@ -2056,6 +2056,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         prefetch = total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total;
     }
     ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    ml.plan_iq_repack(hparams, use_mmap_buffer);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -3312,6 +3313,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.repack_iq                   =*/ false,
     };
 
     return result;

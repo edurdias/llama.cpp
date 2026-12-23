@@ -620,6 +620,7 @@ struct common_params {
     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
     bool load_mtp          = false; // load MTP/NextN layers
+    bool repack_iq         = false; // repack IQ3_S GPU matmul weights to Q4_1 (exact nibbles, <=1.2e-3 fp16 scale rounding) when VRAM headroom allows
 
     bool single_turn       = false; // single turn chat conversation
 

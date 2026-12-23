@@ -366,6 +366,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool repack_iq;       // repack IQ3_S GPU matmul weights to Q4_1 (exact nibbles, <=1.2e-3 fp16 scale rounding) when VRAM headroom allows
     };
 
     struct llama_sampler_seq_config {

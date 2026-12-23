@@ -2520,6 +2520,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_REPACK"));
     add_opt(common_arg(
+        {"--repack-iq"},
+        {"--no-repack-iq"},
+        string_format("repack IQ3_S GPU matmul weights to Q4_1 (exact 4-bit nibbles, <=1.2e-3 fp16 scale rounding) when VRAM headroom allows (default: %s)", params.repack_iq ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.repack_iq = value;
+        }
+    ).set_env("LLAMA_ARG_REPACK_IQ"));
+    add_opt(common_arg(
         {"--no-host"},
         "bypass host buffer allowing extra buffers to be used",
         [](common_params & params) {

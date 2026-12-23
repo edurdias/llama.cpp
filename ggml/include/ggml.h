@@ -653,6 +653,11 @@ extern "C" {
 
     GGML_API bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbytes);
 
+    // Repack IQ3_S blocks into Q4_1 blocks with exact 4-bit nibbles (<= 1.2e-3 fp16 scale rounding
+    // relative to sub-block full scale; n_elements must be a multiple of 256).
+    // Returns false if any sub-block scale overflows fp16.
+    GGML_API bool ggml_repack_iq3_s_to_q4_1(const void * src, void * dst, int64_t n_elements);
+
     // main
 
     GGML_API struct ggml_context * ggml_init (struct ggml_init_params params);
